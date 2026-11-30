@@ -15,7 +15,7 @@ The original Aeris Filter provides spatial robustness, strong and monotonic adap
 - **Data Plane (`aeris-core`):** Interleaved 64-slot AoS Quotient Filter with SIMD `POPCNT`/`PDEP` navigation, in-place adaptation, zero-allocation inserts, and streaming 8-bit LSD radix bulk loading.
 - **Storage Plane (`aeris-storage`):** Crash-consistent CRC32 `CoupledWal` (group-commit batching by default) coupling a RocksDB primary KV store with a write-optimized Reverse Map.
 - **Control Plane (`aeris-control`):** Dynamic-R sliding-window quantile estimator (with static-R bypass), discrete cost optimizer, async rebuilds with CRC32 `FalsePositiveLog` replay, and proactive EWMA expansion/contraction.
-- **Scale Plane (`aeris-scale`):** 64-slot striped chunk locks, wait-free `crossbeam-epoch` RCU swaps, dynamic range sharding, and single-shard/1T direct bypasses.
+- **Scale Plane (`aeris-scale`) & Multi-Key Codec Layer (`aeris-types::codec`):** 64-slot striped chunk locks, wait-free `crossbeam-epoch` RCU swaps, dynamic range sharding, single-shard/1T direct bypasses, zero-allocation order-preserving SQL `WHERE` codecs (integers, temporal, `DECIMAL`, composite, `UUIDv4`/`UUIDv7`/Snowflake, quantized floats, BMI2 `PDEP` 2D Morton spatial), `TypedAerisFilter<C>` with mega-range/lossy-adaptation guards, and shard-local prefix-stripping `StringShardedAerisFilter`.
 - **Advisory Plane (`aeris-sidecar` + `python-sidecar`):** Out-of-process Python gRPC sidecar hosting a Ridge-regularized LinUCB / Doubly-Robust offline contextual bandit and a damped-trend Fourier seasonal forecaster, guarded by a deterministic Rust `SafetyGuardrail` with automatic native fallback.
 
 ---
