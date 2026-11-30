@@ -3,11 +3,12 @@
 
 use super::config::MAX_POST_MERGE_LOAD_FACTOR;
 use super::routing::{compute_median_split_key, RoutingSnapshot};
-use super::shard::{build_shard_from_state, ShardInstance};
+use super::shard::{build_shard_from_state_with_prefix, ShardInstance};
 use super::ShardedAerisSystem;
 use crate::epoch_cell::try_reclaim_retired_epochs;
 use aeris_types::{
-    AerisError, AerisResult, Epoch, FilterConfig, FpLogEntry, Key, ShardBounds, ShardId,
+    longest_common_prefix, AerisError, AerisResult, Epoch, FilterConfig, FpLogEntry, Key,
+    ShardBounds, ShardId,
 };
 use parking_lot::MutexGuard;
 use std::collections::HashSet;
@@ -377,7 +378,7 @@ impl ShardedAerisSystem {
         let right_id = self.allocate_shard_id();
         let child_cfg = self.derived_child_filter_config(&target.rcu_filter.config());
 
-        let (left_shard, fp_left) = build_shard_from_state(
+        let (left_shard, fp_left) = build_shard_from_state_with_prefix(
             &self.root_dir,
             &self.config,
             left_id,
@@ -385,8 +386,9 @@ impl ShardedAerisSystem {
             &child_cfg,
             left_keys,
             &fp_entries,
+            Arc::clone(&target.common_prefix),
         )?;
-        let (right_shard, fp_right) = build_shard_from_state(
+        let (right_shard, fp_right) = build_shard_from_state_with_prefix(
             &self.root_dir,
             &self.config,
             right_id,
@@ -394,6 +396,7 @@ impl ShardedAerisSystem {
             &child_cfg,
             right_keys,
             &fp_entries,
+            Arc::clone(&target.common_prefix),
         )?;
 
         Ok(SplitChildren {
@@ -441,7 +444,11 @@ impl ShardedAerisSystem {
         let merged_id = self.allocate_shard_id();
         let child_cfg = self.derived_child_filter_config(&left.rcu_filter.config());
 
-        let (merged_shard, fp_replayed) = build_shard_from_state(
+        let merged_prefix: Arc<[u8]> = Arc::from(longest_common_prefix(
+            left.common_prefix(),
+            right.common_prefix(),
+        ));
+        let (merged_shard, fp_replayed) = build_shard_from_state_with_prefix(
             &self.root_dir,
             &self.config,
             merged_id,
@@ -449,6 +456,7 @@ impl ShardedAerisSystem {
             &child_cfg,
             &merged_keys,
             &combined_fps,
+            merged_prefix,
         )?;
 
         let mut new_shards = Vec::with_capacity(old_shards.len() - 1);

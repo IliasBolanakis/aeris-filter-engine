@@ -9,8 +9,8 @@ use aeris_core::AerisFilter;
 use aeris_storage::RocksDbReverseMap;
 use aeris_types::{
     AerisError, AerisResult, FilterConfig, FpLogEntry, Key, QueryRange, RangeFilter,
-    ReverseMapStore, ShardBounds, ShardId, ShardTelemetrySnapshot, WorkloadEstimator,
-    MAX_QUOTIENT_BITS,
+    ReverseMapStore, ShardBounds, ShardId, ShardPrefixMetadata, ShardTelemetrySnapshot,
+    WorkloadEstimator, MAX_QUOTIENT_BITS,
 };
 use crossbeam_utils::CachePadded;
 use parking_lot::{Mutex, RwLock};
@@ -40,6 +40,8 @@ pub struct ShardInstance {
     reverse_map: Arc<RocksDbReverseMap>,
     pub(super) fp_log: Arc<FalsePositiveLog>,
     pub(super) estimator: Mutex<SlidingWindowEstimator>,
+    /// Immutable common byte prefix metadata carried by this shard at zero hot-path cost.
+    pub(super) common_prefix: Arc<[u8]>,
     /// Lock Level 2: coordinates concurrent shard mutations (`read()`) with
     /// exclusive split/merge quiescence (`write()`, strict ascending `min_key`
     /// order). NEVER held by point or range query readers.
@@ -97,6 +99,21 @@ impl ShardInstance {
     #[must_use]
     pub fn fp_log(&self) -> Arc<FalsePositiveLog> {
         Arc::clone(&self.fp_log)
+    }
+
+    /// Returns this shard's immutable common byte prefix metadata slice (empty by default).
+    #[inline]
+    #[must_use]
+    pub fn common_prefix(&self) -> &[u8] {
+        &self.common_prefix
+    }
+
+    /// Returns an owned [`ShardPrefixMetadata`] snapshot describing this shard's
+    /// identifier and immutable common byte prefix.
+    #[inline]
+    #[must_use]
+    pub fn prefix_metadata(&self) -> ShardPrefixMetadata {
+        ShardPrefixMetadata::new(self.shard_id, self.common_prefix.to_vec())
     }
 
     /// Returns `true` if this shard has been retired by a completed split or merge.
@@ -195,6 +212,32 @@ pub(super) fn build_shard_from_state(
     sorted_keys: &[Key],
     source_fp_entries: &[FpLogEntry],
 ) -> AerisResult<(ShardInstance, usize)> {
+    build_shard_from_state_with_prefix(
+        root_dir,
+        config,
+        shard_id,
+        bounds,
+        base_cfg,
+        sorted_keys,
+        source_fp_entries,
+        Arc::from(&b""[..]),
+    )
+}
+
+/// Builds a fresh persistent [`ShardInstance`] carrying immutable `common_prefix`
+/// metadata at `<root_dir>/shard_<shard_id>/`, bulk-loading `sorted_keys` and
+/// replaying relevant clamped FP log entries.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_shard_from_state_with_prefix(
+    root_dir: &Path,
+    config: &ShardingConfig,
+    shard_id: ShardId,
+    bounds: ShardBounds,
+    base_cfg: &FilterConfig,
+    sorted_keys: &[Key],
+    source_fp_entries: &[FpLogEntry],
+    common_prefix: Arc<[u8]>,
+) -> AerisResult<(ShardInstance, usize)> {
     let (reverse_map, fp_log) = open_shard_stores(root_dir, config, shard_id)?;
     let mut filter = bulk_load_with_auto_expand(base_cfg, sorted_keys, reverse_map.as_ref())?;
     let fp_replayed = migrate_and_replay_fp_log(
@@ -224,6 +267,7 @@ pub(super) fn build_shard_from_state(
         reverse_map,
         fp_log,
         estimator: Mutex::new(estimator),
+        common_prefix,
         write_coordinator: CachePadded::new(RwLock::new(())),
         retired: CachePadded::new(AtomicBool::new(false)),
         query_counts: std::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),

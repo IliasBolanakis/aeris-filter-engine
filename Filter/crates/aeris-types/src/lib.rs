@@ -10,6 +10,7 @@
 
 #![deny(missing_docs)]
 
+pub mod codec;
 pub mod config;
 pub mod constants;
 pub mod error;
@@ -20,6 +21,19 @@ pub mod telemetry;
 pub mod traits;
 pub mod wal;
 
+pub use codec::{
+    ceil_div_partition, compare_against_prefix_family, decode_i16, decode_i32, decode_i64,
+    encode_i16, encode_i32, encode_i64, extract_timestamp_ms, longest_common_prefix,
+    longest_common_prefix_slice, pack_be_floor, pack_be_prefix_upper, recommended_shift_bits,
+    BypassReason, CompositeCodec, CompositeKey, DateCodec, DecimalCodec, F32QuantCodec,
+    F64QuantCodec, FloatQuantConfig, I16Codec, I32Codec, I64Codec, KeyCodec, MortonInterleaver,
+    PointProjection, RangeProjection, ScalarMortonInterleaver, ShardPrefixCodec,
+    ShardPrefixMetadata, ShardStringPointProjection, ShardStringRangeProjection, ShortStringCodec,
+    SmallIntervals, SnowflakeCodec, SpatialMortonCodec, SpatialPoint2D, StringEncodingMode,
+    TemporalUnit, TimestampCodec, TypedAdaptationReport, TypedQueryOutcome, U16Codec, U32Codec,
+    U64Codec, UuidV4Codec, UuidV7Codec, DEFAULT_MAX_SUBQUERIES_S_MAX, DEFAULT_SPATIAL_K_MAX,
+    MAX_MULTI_INTERVALS,
+};
 pub use config::{CostModelParams, FilterConfig, SafetyBounds, ShardBounds};
 pub use constants::{
     KeepsakeSlotKind, DEFAULT_HASH_SEED, DEFAULT_MIN_CONFIDENCE, DEFAULT_TARGET_LOAD_FACTOR,

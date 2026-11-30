@@ -51,7 +51,7 @@ pub use shard::ShardInstance;
 use crate::epoch_cell::{current_thread_stripe_slot, EpochCell};
 use aeris_types::{
     AdaptationReport, AerisError, AerisResult, Epoch, Key, QueryRange, ShardBounds, ShardId,
-    ShardTelemetrySnapshot, WorkloadEstimator,
+    ShardPrefixMetadata, ShardTelemetrySnapshot, WorkloadEstimator,
 };
 use crossbeam_epoch::Guard;
 use parking_lot::Mutex;
@@ -219,6 +219,14 @@ impl ShardedAerisSystem {
     pub fn shard_telemetry_snapshots(&self) -> Vec<ShardTelemetrySnapshot> {
         self.routing
             .with_ref(|snap| snap.shards.iter().map(|s| s.telemetry_snapshot()).collect())
+    }
+
+    /// Returns immutable [`ShardPrefixMetadata`] for all active shards in strict
+    /// ascending `bounds.min_key` order.
+    #[must_use]
+    pub fn shard_prefix_metadata(&self) -> Vec<ShardPrefixMetadata> {
+        self.routing
+            .with_ref(|snap| snap.shards.iter().map(|s| s.prefix_metadata()).collect())
     }
 
     /// Returns the [`ShardId`] currently owning `key` via wait-free RCU routing.
@@ -523,6 +531,56 @@ impl ShardedAerisSystem {
             }
             cursor = sub_end + 1;
         }
+    }
+
+    /// Off-hot-path lookup returning all stored 64-bit unsigned keys currently
+    /// persisted inside `range` across all intersecting shards, sorted ascending
+    /// and deduplicated.
+    ///
+    /// Used by lossy typed codecs (`TypedAerisFilter`) to enforce **Lossy-Adaptation
+    /// Safety**: before adapting a coarsened or truncated `u64` interval, callers
+    /// discover any genuinely stored `u64` keys colliding into `range` in
+    /// `O(matched_boxes)` Reverse Map point lookups (zero full Reverse Map scans)
+    /// so live keys are never suppressed or recorded in the [`aeris_control::FalsePositiveLog`].
+    ///
+    /// # Errors
+    /// Propagates [`AerisError::StorageError`] if Reverse Map lookups fail.
+    pub fn find_stored_keys_in_range(&self, range: QueryRange) -> AerisResult<Vec<Key>> {
+        let mut stored = Vec::new();
+        let mut cursor = range.start();
+
+        loop {
+            let guard = crossbeam_epoch::pin();
+            let snap = self.routing.load(&guard);
+            let shard = snap.route_key(cursor);
+            let _write_guard = shard.write_coordinator.read();
+            if shard.is_retired() {
+                continue;
+            }
+
+            let sub_end = range.end().min(shard.bounds.max_key);
+            let clamped = QueryRange::new(cursor, sub_end)?;
+            let matching_fps = shard.rcu_filter.locate_matching_fingerprints(clamped);
+            if !matching_fps.is_empty() {
+                let reverse_map = shard.active_reverse_map();
+                for fp in &matching_fps {
+                    for key in reverse_map.get_keys(fp)? {
+                        if clamped.contains(key) {
+                            stored.push(key);
+                        }
+                    }
+                }
+            }
+
+            if sub_end == range.end() {
+                break;
+            }
+            cursor = sub_end + 1;
+        }
+
+        stored.sort_unstable();
+        stored.dedup();
+        Ok(stored)
     }
 
     /// Allocates a strictly unique monotonic [`ShardId`].

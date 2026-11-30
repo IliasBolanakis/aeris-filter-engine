@@ -93,6 +93,10 @@ bench = false
 name = "aeris_benchmarks"
 harness = false
 
+[[bench]]
+name = "codec_parity_benchmarks"
+harness = false
+
 [[bin]]
 name = "trace_gen"
 path = "src/bin/trace_gen.rs"

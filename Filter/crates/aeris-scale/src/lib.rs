@@ -18,6 +18,14 @@
 //!   median splits, adjacent underloaded merges, race-free `retired` retry
 //!   semantics, and 100% monotonic false-positive elimination across topology
 //!   changes.
+//! - [`TypedAerisFilter`]: zero-allocation generic typed facade over
+//!   [`ShardedAerisSystem`] enforcing [`aeris_types::KeyCodec`] order-preserving
+//!   projection, planner mega-range bypass guards (`S_max`), and Lossy-Adaptation
+//!   Safety.
+//! - [`StringShardedAerisFilter`]: concurrent range-sharded filter for short
+//!   `CHAR` / `VARCHAR` byte-slice keys with immutable shard-local common-prefix
+//!   stripping, collision-safe deletes/adaptation, and lossless split/merge
+//!   prefix recomputation.
 //!
 //! # Global Lock-Ordering Hierarchy
 //!
@@ -57,7 +65,9 @@
 pub mod chunk_locks;
 pub mod epoch_cell;
 pub mod rcu_filter;
+pub mod shard_prefix;
 pub mod sharding;
+pub mod typed_filter;
 
 pub use aeris_control;
 pub use aeris_core;
@@ -70,10 +80,17 @@ pub use chunk_locks::{
 };
 pub use epoch_cell::{EpochCell, INITIAL_EPOCH};
 pub use rcu_filter::{FilterGeneration, RcuAerisFilter, RcuExpansionReport, RcuRebuildReport};
+pub use shard_prefix::{
+    next_lexicographical_key, StringShardBounds, StringShardMergeReport, StringShardSplitReport,
+    StringShardedAerisFilter,
+};
 pub use sharding::{
     compute_bounds_from_split_keys, compute_median_split_key, compute_uniform_bounds, MergeReport,
     RebalanceReport, RoutingSnapshot, ShardInstance, ShardedAerisSystem, ShardingConfig,
     SplitReport, DEFAULT_INITIAL_SHARD_COUNT, DEFAULT_MAX_SHARDS, DEFAULT_MERGE_LOAD_THRESHOLD,
     DEFAULT_MIN_SHARDS, DEFAULT_SPLIT_LOAD_THRESHOLD, DEFAULT_SPLIT_MIN_KEYS,
     MAX_POST_MERGE_LOAD_FACTOR,
+};
+pub use typed_filter::{
+    SimdSpatialMortonCodec, TypedAerisFilter, TypedFilterConfig, TypedFilterMetrics,
 };

@@ -1,10 +1,12 @@
-//! SIMD-accelerated 64-bit `POPCNT` and `PDEP` rank/select primitives with
-//! portable scalar fallbacks.
+//! SIMD-accelerated 64-bit `POPCNT`, `PDEP`, `PEXT`, rank/select, and 2D Morton
+//! (Z-order) interleaving primitives with portable scalar fallbacks.
 //!
 //! This module is the **only** module in `aeris-core` permitted to contain
-//! `unsafe` code. Every `unsafe` block is guarded by runtime CPU feature
-//! detection (`is_x86_feature_detected!`) and has a bit-exact portable scalar
-//! fallback verified by unit tests.
+//! `unsafe` code. Every `unsafe` block is guarded by compile-time target feature
+//! checks or runtime CPU feature detection (`is_x86_feature_detected!`) and has
+//! a bit-exact portable scalar fallback verified by unit tests.
+
+use aeris_types::{MortonInterleaver, ScalarMortonInterleaver};
 
 /// Counts the number of set (`1`) bits in `x` using a portable scalar implementation.
 ///
@@ -182,6 +184,227 @@ pub fn rank64_exclusive(bitmap: u64, pos: u32) -> u32 {
     popcnt64(bitmap & mask)
 }
 
+/// Extracts bits from `src` at bit positions where `mask` has `1`s and packs them
+/// contiguously into the low bits of the result using a portable scalar loop
+/// (exact semantics of x86 BMI2 `PEXT`).
+///
+/// # Postconditions
+/// - Bit `k` (0-based from LSB) of the result receives the bit of `src` at the
+///   position of the `k`-th set bit of `mask`.
+/// - All bit positions `>= popcnt(mask)` in the result are strictly `0`.
+///
+/// # Complexity
+/// `O(popcnt(mask))` worst-case iterations (`<= 64`), `O(1)` space.
+#[inline]
+pub const fn pext_u64_scalar(src: u64, mut mask: u64) -> u64 {
+    let mut result = 0u64;
+    let mut out_bit = 1u64;
+    while (src & mask) != 0 {
+        let lowest_bit = mask.isolate_lowest_one();
+        if (src & lowest_bit) != 0 {
+            result |= out_bit;
+        }
+        mask &= mask - 1;
+        out_bit <<= 1;
+    }
+    result
+}
+
+/// Parallel Bits Extract (`PEXT`): extracts bits from `src` at bit positions
+/// selected by set bits in `mask` and packs them contiguously into the low bits
+/// of the result.
+///
+/// Uses the x86-64 BMI2 `_pext_u64` instruction when supported by the host CPU,
+/// falling back transparently to [`pext_u64_scalar`] on non-BMI2 CPUs or
+/// non-x86 architectures.
+///
+/// # Complexity
+/// `O(1)` time (single instruction on BMI2 CPUs), `O(1)` space.
+#[inline]
+pub fn pext_u64(src: u64, mask: u64) -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: Compile-time `target_feature = "bmi2"` guarantees CPU support.
+        unsafe { pext_u64_bmi2(src, mask) }
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2")))]
+    {
+        if std::arch::is_x86_feature_detected!("bmi2") {
+            // SAFETY: Runtime feature detection verified that this x86_64 CPU
+            // supports the `bmi2` instruction set extension.
+            return unsafe { pext_u64_bmi2(src, mask) };
+        }
+        pext_u64_scalar(src, mask)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        pext_u64_scalar(src, mask)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[inline]
+unsafe fn pext_u64_bmi2(src: u64, mask: u64) -> u64 {
+    // SAFETY: Caller has verified `bmi2` support via compile-time `target_feature`
+    // or runtime `is_x86_feature_detected!("bmi2")`. `_pext_u64` is a pure
+    // register-to-register instruction with no memory accesses.
+    core::arch::x86_64::_pext_u64(src, mask)
+}
+
+/// 64-bit mask selecting all even bit positions (`0, 2, 4, ..., 62`) for 2D Morton
+/// (Z-order) `x`-coordinate interleaving and deinterleaving.
+pub const MORTON_EVEN_MASK: u64 = 0x5555_5555_5555_5555;
+
+/// 64-bit mask selecting all odd bit positions (`1, 3, 5, ..., 63`) for 2D Morton
+/// (Z-order) `y`-coordinate interleaving and deinterleaving.
+pub const MORTON_ODD_MASK: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+
+/// Interleaves 32-bit `(x, y)` coordinates into a 64-bit 2D Morton (Z-order) code
+/// using the portable `const fn` scalar implementation from
+/// [`ScalarMortonInterleaver::interleave_const`].
+///
+/// # Postconditions
+/// - Bit `i` (`0..32`) of `x` is placed at even bit position `2 * i`.
+/// - Bit `i` (`0..32`) of `y` is placed at odd bit position `2 * i + 1`.
+///
+/// # Complexity
+/// `O(1)` time and `O(1)` space, zero heap allocation.
+#[inline]
+#[must_use]
+pub const fn morton2d_interleave_scalar(x: u32, y: u32) -> u64 {
+    ScalarMortonInterleaver::interleave_const(x, y)
+}
+
+/// Interleaves 32-bit `(x, y)` coordinates into a 64-bit 2D Morton (Z-order) code
+/// where `x` occupies even bits (`0, 2, ..., 62`) and `y` occupies odd bits
+/// (`1, 3, ..., 63`).
+///
+/// Uses two x86-64 BMI2 `_pdep_u64` instructions behind a single feature check
+/// when BMI2 is available, falling back transparently to
+/// [`morton2d_interleave_scalar`] on non-BMI2 CPUs or non-x86 architectures.
+///
+/// # Complexity
+/// `O(1)` time (two `PDEP` instructions + OR on BMI2 CPUs), `O(1)` space,
+/// zero heap allocation.
+#[inline]
+#[must_use]
+pub fn morton2d_interleave(x: u32, y: u32) -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: Compile-time `target_feature = "bmi2"` guarantees CPU support.
+        unsafe { morton2d_interleave_bmi2(x, y) }
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2")))]
+    {
+        if std::arch::is_x86_feature_detected!("bmi2") {
+            // SAFETY: Runtime feature detection verified that this x86_64 CPU
+            // supports the `bmi2` instruction set extension.
+            return unsafe { morton2d_interleave_bmi2(x, y) };
+        }
+        morton2d_interleave_scalar(x, y)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        morton2d_interleave_scalar(x, y)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[inline]
+unsafe fn morton2d_interleave_bmi2(x: u32, y: u32) -> u64 {
+    // SAFETY: Caller has verified `bmi2` support via compile-time `target_feature`
+    // or runtime `is_x86_feature_detected!("bmi2")`. Both `_pdep_u64` calls are
+    // pure register-to-register instructions with no memory accesses.
+    core::arch::x86_64::_pdep_u64(u64::from(x), MORTON_EVEN_MASK)
+        | core::arch::x86_64::_pdep_u64(u64::from(y), MORTON_ODD_MASK)
+}
+
+/// Deinterleaves a 64-bit 2D Morton (Z-order) code back into `(x, y)` coordinates
+/// using the portable `const fn` scalar implementation from
+/// [`ScalarMortonInterleaver::deinterleave_const`].
+///
+/// # Postconditions
+/// - Returns `(x, y)` such that `morton2d_interleave_scalar(x, y) == z`.
+///
+/// # Complexity
+/// `O(1)` time and `O(1)` space, zero heap allocation.
+#[inline]
+#[must_use]
+pub const fn morton2d_deinterleave_scalar(z: u64) -> (u32, u32) {
+    ScalarMortonInterleaver::deinterleave_const(z)
+}
+
+/// Deinterleaves a 64-bit 2D Morton (Z-order) code back into `(x, y)` coordinates,
+/// extracting even bits into `x` and odd bits into `y`.
+///
+/// Uses two x86-64 BMI2 `_pext_u64` instructions behind a single feature check
+/// when BMI2 is available, falling back transparently to
+/// [`morton2d_deinterleave_scalar`] on non-BMI2 CPUs or non-x86 architectures.
+///
+/// # Postconditions
+/// - Returns `(x, y)` such that `morton2d_interleave(x, y) == z`.
+///
+/// # Complexity
+/// `O(1)` time (two `PEXT` instructions on BMI2 CPUs), `O(1)` space,
+/// zero heap allocation.
+#[inline]
+#[must_use]
+pub fn morton2d_deinterleave(z: u64) -> (u32, u32) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // SAFETY: Compile-time `target_feature = "bmi2"` guarantees CPU support.
+        unsafe { morton2d_deinterleave_bmi2(z) }
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2")))]
+    {
+        if std::arch::is_x86_feature_detected!("bmi2") {
+            // SAFETY: Runtime feature detection verified that this x86_64 CPU
+            // supports the `bmi2` instruction set extension.
+            return unsafe { morton2d_deinterleave_bmi2(z) };
+        }
+        morton2d_deinterleave_scalar(z)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        morton2d_deinterleave_scalar(z)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2")]
+#[inline]
+unsafe fn morton2d_deinterleave_bmi2(z: u64) -> (u32, u32) {
+    // SAFETY: Caller has verified `bmi2` support via compile-time `target_feature`
+    // or runtime `is_x86_feature_detected!("bmi2")`. Both `_pext_u64` calls are
+    // pure register-to-register instructions with no memory accesses.
+    let x = core::arch::x86_64::_pext_u64(z, MORTON_EVEN_MASK) as u32;
+    let y = core::arch::x86_64::_pext_u64(z, MORTON_ODD_MASK) as u32;
+    (x, y)
+}
+
+/// Zero-sized hardware-accelerated 2D Morton (Z-order) interleaver implementing
+/// [`MortonInterleaver`].
+///
+/// Dispatches to x86-64 BMI2 `PDEP`/`PEXT` instructions via
+/// [`morton2d_interleave`] and [`morton2d_deinterleave`], falling back
+/// transparently to [`ScalarMortonInterleaver`] when BMI2 is unavailable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SimdMortonInterleaver;
+
+impl MortonInterleaver for SimdMortonInterleaver {
+    #[inline]
+    fn interleave(x: u32, y: u32) -> u64 {
+        morton2d_interleave(x, y)
+    }
+
+    #[inline]
+    fn deinterleave(z: u64) -> (u32, u32) {
+        morton2d_deinterleave(z)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +524,139 @@ mod tests {
                     assert_eq!(idx, 64);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pext_matches_scalar_on_edges_and_random() {
+        let edges = [
+            0u64,
+            1,
+            0xFF,
+            1u64 << 63,
+            u64::MAX,
+            u64::MAX - 1,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x5555_5555_5555_5555,
+            0x00FF_00FF_00FF_00FF,
+            0x8000_0000_0000_0001,
+        ];
+        for &src in &edges {
+            for &mask in &edges {
+                let got = pext_u64(src, mask);
+                let expected = pext_u64_scalar(src, mask);
+                assert_eq!(
+                    got, expected,
+                    "pext mismatch for src={src:#x}, mask={mask:#x}"
+                );
+
+                let bits = popcnt64(mask);
+                let low_mask = if bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << bits) - 1
+                };
+                assert_eq!(
+                    pext_u64(pdep_u64(src, mask), mask),
+                    src & low_mask,
+                    "pext(pdep(src, mask), mask) identity failed for src={src:#x}, mask={mask:#x}"
+                );
+            }
+        }
+
+        assert_eq!(pext_u64(u64::MAX, 0), 0);
+        assert_eq!(
+            pext_u64(0x0123_4567_89AB_CDEF, u64::MAX),
+            0x0123_4567_89AB_CDEF
+        );
+        assert_eq!(
+            pext_u64(MORTON_EVEN_MASK, MORTON_EVEN_MASK),
+            u64::from(u32::MAX)
+        );
+        assert_eq!(pext_u64(MORTON_ODD_MASK, MORTON_EVEN_MASK), 0);
+        assert_eq!(
+            pext_u64(MORTON_ODD_MASK, MORTON_ODD_MASK),
+            u64::from(u32::MAX)
+        );
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x51ED_0004);
+        for _ in 0..10_000 {
+            let src = rng.next_u64();
+            let mask = rng.next_u64();
+            assert_eq!(pext_u64(src, mask), pext_u64_scalar(src, mask));
+
+            let bits = popcnt64(mask);
+            let low_mask = if bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            };
+            assert_eq!(pext_u64(pdep_u64(src, mask), mask), src & low_mask);
+        }
+    }
+
+    #[test]
+    fn morton2d_simd_matches_scalar_and_round_trips() {
+        assert_eq!(std::mem::size_of::<SimdMortonInterleaver>(), 0);
+        let _interleaver = SimdMortonInterleaver;
+
+        let check_pair = |x: u32, y: u32| {
+            let z = morton2d_interleave(x, y);
+            let z_scalar = morton2d_interleave_scalar(x, y);
+            assert_eq!(z, z_scalar, "interleave mismatch for ({x:#x}, {y:#x})");
+            assert_eq!(SimdMortonInterleaver::interleave(x, y), z);
+            assert_eq!(ScalarMortonInterleaver::interleave(x, y), z);
+
+            let dec = morton2d_deinterleave(z);
+            let dec_scalar = morton2d_deinterleave_scalar(z);
+            assert_eq!(dec, dec_scalar, "deinterleave mismatch for z={z:#x}");
+            assert_eq!(dec, (x, y), "round-trip mismatch for ({x:#x}, {y:#x})");
+            assert_eq!(SimdMortonInterleaver::deinterleave(z), (x, y));
+            assert_eq!(ScalarMortonInterleaver::deinterleave(z), (x, y));
+        };
+
+        assert_eq!(morton2d_interleave(0, 0), 0);
+        assert_eq!(morton2d_interleave(u32::MAX, 0), MORTON_EVEN_MASK);
+        assert_eq!(morton2d_interleave(0, u32::MAX), MORTON_ODD_MASK);
+        assert_eq!(morton2d_interleave(u32::MAX, u32::MAX), u64::MAX);
+
+        let boundary_and_seam_pairs = [
+            (0u32, 0u32),
+            (u32::MAX, 0),
+            (0, u32::MAX),
+            (u32::MAX, u32::MAX),
+            (1, 0),
+            (0, 1),
+            (1, 1),
+            (0x7FFF_FFFF, 0x7FFF_FFFF),
+            (0x8000_0000, 0x7FFF_FFFF),
+            (0x7FFF_FFFF, 0x8000_0000),
+            (0x8000_0000, 0x8000_0000),
+            (0x0000_FFFF, 0x0001_0000),
+            (0x0001_0000, 0x0000_FFFF),
+            (0x5555_5555, 0xAAAA_AAAA),
+            (0xAAAA_AAAA, 0x5555_5555),
+        ];
+        for (x, y) in boundary_and_seam_pairs {
+            check_pair(x, y);
+        }
+
+        for bit in 0..32u32 {
+            let p = 1u32 << bit;
+            assert_eq!(morton2d_interleave(p, 0), 1u64 << (2 * bit));
+            assert_eq!(morton2d_interleave(0, p), 1u64 << (2 * bit + 1));
+            check_pair(p, 0);
+            check_pair(0, p);
+            check_pair(p, p);
+            check_pair(p.wrapping_sub(1), p);
+            check_pair(p, p.wrapping_sub(1));
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x51ED_0005);
+        for _ in 0..10_000 {
+            let x = rng.next_u32();
+            let y = rng.next_u32();
+            check_pair(x, y);
         }
     }
 }
